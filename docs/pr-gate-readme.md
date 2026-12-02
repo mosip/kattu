@@ -289,9 +289,10 @@ These are things the **calling workflow / caller repo** must provide — the gat
   location has a `package.json` both Android jobs install the npm dependencies first (same
   package-manager detection as `coverage-npm`, `NODE_VERSION`). The install is best effort: if it
   fails, Gradle runs anyway and fails with its own message only if it really needs `node_modules`.
-- `android-lint` is advisory, so a lint run that produces nothing (Gradle exits non-zero) does not
-  fail the job, but it now raises a `::warning` annotation saying that nothing was checked, instead
-  of looking like a clean pass.
+- `android-lint` is advisory, so a non-zero Gradle exit does not fail the job, but it now raises a
+  `::warning` annotation instead of looking like a clean pass. Lint exits non-zero both when it finds
+  errors (the report is still produced) and when Gradle fails before linting starts, so check the
+  `android-lint-report` artifact and the job log to tell which.
 
 ### Flutter (`coverage-flutter`)
 - `pubspec.yaml` at the Flutter location; tests under `test/`.
@@ -315,9 +316,12 @@ These are things the **calling workflow / caller repo** must provide — the gat
   the base and head scans of `trivy_comment_mode: diff` stay comparable.
 - Repositories that fail fast (the name does not resolve, the connection is refused, a TLS or HTTP
   error) are left alone: Trivy skips them in seconds and the scan is already complete.
-- **Fallback:** a host given as an IP address cannot be redirected by name, and the redirect is
-  verified after it is made; in either case, or if the runner will not let `/etc/hosts` change, the
-  scan falls back to `TRIVY_OFFLINE_SCAN` (no remote Maven resolution) and says so in a warning.
+- **Fallback:** the scan falls back to `TRIVY_OFFLINE_SCAN` (no remote Maven resolution) and says so
+  in a warning when a hung host cannot be redirected safely: it is given as an IP address, it also
+  has a repository that does answer (redirecting the name would cut that one off too), the redirect
+  does not take effect when it is verified, or the runner will not let `/etc/hosts` change. It also
+  falls back when more than 100 repositories are found, because only the first 100 are checked (they
+  are checked concurrently).
   Offline mode reports a dependency that pins its own `<version>`, but not a version inherited from a
   remote parent or BOM, nor transitive dependencies. On the same pom with a hung host, redirecting
   found 65 findings and offline mode found 3; on the real `mimoto` and `inji-certify` poms offline

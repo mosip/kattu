@@ -553,11 +553,13 @@ jobs:
       # TRIVY_EXTRA_MAVEN_REPOS -- and point any host that does not answer at 127.0.0.1 for the rest
       # of the job. Trivy is then refused at once, skips that repository like any other unreachable
       # one, and still resolves everything else, so the scan keeps its coverage. The decision is made
-      # once per job, so the base and head scans stay comparable. A host given as an IP address
-      # cannot be redirected by name, and neither can anything if the redirect does not take effect;
-      # in those cases the scan falls back to TRIVY_OFFLINE_SCAN (no remote resolution), which still
-      # reports a dependency that pins its own version but not versions inherited from a remote
-      # parent/BOM or transitive dependencies, so it is announced with a warning.
+      # once per job, so the base and head scans stay comparable. Some cases cannot be handled by
+      # redirecting a name: a host given as an IP address, a host that has one repository that does
+      # not answer and another that does (redirecting it would cut off the healthy one), a redirect
+      # that does not take effect, and more repositories than can be checked. In those cases the
+      # scan falls back to TRIVY_OFFLINE_SCAN (no remote resolution), which still reports a
+      # dependency that pins its own version but not versions inherited from a remote parent/BOM or
+      # transitive dependencies, so it is announced with a warning.
       - name: Check Maven repositories Trivy may contact
         env:
           EXTRA_REPOS: ${{ inputs.TRIVY_EXTRA_MAVEN_REPOS }}
@@ -569,9 +571,14 @@ jobs:
           import re
           import subprocess
           import xml.etree.ElementTree as ET
+          from concurrent.futures import ThreadPoolExecutor
           from urllib.parse import urlsplit
 
-          MAX_REPOS = 30
+          # Every candidate is probed, concurrently so that several dead hosts do not add up. Past
+          # MAX_REPOS the rest cannot be checked; that is reported and handled like any other case
+          # that cannot be redirected, it is never dropped silently.
+          MAX_REPOS = 100
+          PROBE_WORKERS = 16
           URL_RE = re.compile(r'https?://[A-Za-z0-9._~:/@%+-]+')
           HOST_RE = re.compile(r'[a-z0-9]([a-z0-9.-]*[a-z0-9])?')
 
@@ -633,23 +640,38 @@ jobs:
               return rc != CURL_TIMEOUT
 
 
-          candidates = sorted(declared | extra)[:MAX_REPOS]
-          hung = [u for u in candidates if not answers(u)]
+          ordered = sorted(declared | extra)
+          candidates = ordered[:MAX_REPOS]
+          with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+              replies = list(pool.map(answers, candidates))
+          hung = [u for u, ok in zip(candidates, replies) if not ok]
           print(f'Checked {len(candidates)} Maven repositories '
                 f'({len(declared)} declared in pom.xml files, {len(extra)} known or requested); '
                 f'{len(hung)} did not answer.')
 
+          # Redirecting a host name affects every repository on it, so a name is only redirected
+          # when none of the repositories on it answered.
+          answered = {}
+          for url, ok in zip(candidates, replies):
+              answered.setdefault(urlsplit(url).hostname or '', []).append(ok)
+
           names, offline_reason = set(), None
+          if len(ordered) > MAX_REPOS:
+              offline_reason = (f'{len(ordered)} Maven repositories were found and only the first '
+                                f'{MAX_REPOS} could be checked')
           for url in hung:
               host = urlsplit(url).hostname or ''
               try:
                   ipaddress.ip_address(host)
-                  offline_reason = f'{host} is an IP address'
+                  offline_reason = offline_reason or f'{host} is an IP address'
               except ValueError:
-                  if HOST_RE.fullmatch(host):
-                      names.add(host)
+                  if not HOST_RE.fullmatch(host):
+                      offline_reason = offline_reason or 'a host name could not be redirected'
+                  elif any(answered[host]):
+                      offline_reason = offline_reason or (
+                          f'{host} has a repository that does not answer and another that does')
                   else:
-                      offline_reason = 'a host name could not be redirected'
+                      names.add(host)
 
           if names:
               entries = ''.join(f'127.0.0.1 {h}\n::1 {h}\n' for h in sorted(names))
@@ -664,9 +686,10 @@ jobs:
                   if still:
                       offline_reason = 'the redirect did not take effect'
                   else:
+                      rest = '' if offline_reason else ' Every other repository is still used.'
                       print(f'::warning title=Trivy: Maven repository did not answer::'
                             f'{", ".join(sorted(names))} did not answer, so it is skipped for this scan '
-                            '(pointed at 127.0.0.1). Every other repository is still used.')
+                            f'(pointed at 127.0.0.1).{rest}')
 
           if offline_reason:
               with open(os.environ['GITHUB_ENV'], 'a') as env:
@@ -1115,7 +1138,7 @@ jobs:
           set -e
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           if [ "$code" -ne 0 ]; then
-            echo "::warning title=Android Lint did not complete::./gradlew lint exited with $code, so no lint results were produced. The job stays green because Android Lint is advisory, but nothing was checked."
+            echo "::warning title=Android Lint exited with $code::Lint exits non-zero when it finds errors, and also when Gradle fails before linting starts. Check the android-lint-report artifact and the job log to tell which. The job stays green because Android Lint is advisory."
           fi
           echo "Android Lint finished with exit code $code (non-blocking)."
 

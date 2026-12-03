@@ -308,8 +308,9 @@ These are things the **calling workflow / caller repo** must provide — the gat
   `inji-certify` and `vc-verifier`; none of their `pom.xml` files mention it, it comes from
   `ld-signatures-java` and `key-formats-java`.
 - Before scanning, the job makes one `HEAD` request (10 s limit, redirects followed) to each
-  repository declared in a pom's direct `<repositories>` (PR tree and base tree), to a built-in list
-  of hosts known to be pulled in by dependency POMs, and to the URLs in `TRIVY_EXTRA_MAVEN_REPOS`.
+  repository declared in a pom's direct `<repositories>` (PR tree and base tree), to Maven Central
+  (Trivy always uses it, declared or not), to a built-in list of hosts known to be pulled in by
+  dependency POMs, and to the URLs in `TRIVY_EXTRA_MAVEN_REPOS`.
   A host that does not answer is **pointed at `127.0.0.1` for the rest of the job**, so Trivy is
   refused immediately, skips that repository like any other unreachable one, and still resolves
   everything else. The job log has a warning naming the host. The decision is made once per job, so

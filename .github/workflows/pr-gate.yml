@@ -579,13 +579,16 @@ jobs:
           # that cannot be redirected, it is never dropped silently.
           MAX_REPOS = 100
           PROBE_WORKERS = 16
-          URL_RE = re.compile(r'https?://[A-Za-z0-9._~:/@%+-]+')
+          URL_RE = re.compile(r'https?://[A-Za-z0-9._~:/@%+\[\]-]+')
           HOST_RE = re.compile(r'[a-z0-9]([a-z0-9.-]*[a-z0-9])?')
 
           # Repositories that published dependency POMs declare, so no pom.xml here lists them.
           KNOWN_TRANSITIVE = [
               'https://repo.sovrin.org/repository/maven-public/',  # ld-signatures-java, key-formats-java
           ]
+          # Trivy resolves from Maven Central whether or not a pom declares it. Probing it also lets
+          # the same-host check below notice a pom that declares another port of the same host.
+          DEFAULT_REPOS = ['https://repo.maven.apache.org/maven2/']
 
 
           def local(tag):
@@ -596,7 +599,12 @@ jobs:
               # URLs come from the repository's files or from a caller input, so they are matched
               # against a strict pattern, URLs with credentials are skipped, and they are only ever
               # passed to curl as an argument, never to a shell.
-              return bool(URL_RE.fullmatch(url)) and '@' not in urlsplit(url).netloc
+              if not URL_RE.fullmatch(url):
+                  return False
+              try:
+                  return '@' not in urlsplit(url).netloc
+              except ValueError:  # for example an unbalanced [ in an IPv6 literal
+                  return False
 
 
           # Trivy reads only a pom's direct <repositories> (its parser maps `repositories>repository`).
@@ -616,7 +624,7 @@ jobs:
                           if local(child.tag) == 'url' and child.text and usable(child.text.strip()):
                               declared.add(child.text.strip())
 
-          extra = set(u for u in KNOWN_TRANSITIVE if usable(u))
+          extra = set(u for u in KNOWN_TRANSITIVE + DEFAULT_REPOS if usable(u))
           for line in os.environ.get('EXTRA_REPOS', '').splitlines():
               line = line.strip()
               if line and not line.startswith('#') and usable(line):
@@ -632,7 +640,7 @@ jobs:
 
           def answers(url):
               rc = subprocess.run(
-                  ['curl', '-sS', '-o', '/dev/null', '--head', '--connect-timeout', '5',
+                  ['curl', '-sS', '--globoff', '-o', '/dev/null', '--head', '--connect-timeout', '5',
                    '--max-time', '10', '--location', '--max-redirs', '3',
                    '--proto', '=http,https', '--proto-redir', '=http,https', url],
                   stderr=subprocess.DEVNULL,
@@ -655,21 +663,28 @@ jobs:
           for url, ok in zip(candidates, replies):
               answered.setdefault(urlsplit(url).hostname or '', []).append(ok)
 
-          names, offline_reason = set(), None
+          # Every reason the scan cannot keep full remote resolution is kept, so none is lost.
+          names, reasons = set(), []
+
+
+          def note(reason):
+              if reason not in reasons:
+                  reasons.append(reason)
+
+
           if len(ordered) > MAX_REPOS:
-              offline_reason = (f'{len(ordered)} Maven repositories were found and only the first '
-                                f'{MAX_REPOS} could be checked')
+              note(f'{len(ordered)} Maven repositories were found and only the first '
+                   f'{MAX_REPOS} could be checked')
           for url in hung:
               host = urlsplit(url).hostname or ''
               try:
                   ipaddress.ip_address(host)
-                  offline_reason = offline_reason or f'{host} is an IP address'
+                  note(f'{host} is an IP address')
               except ValueError:
                   if not HOST_RE.fullmatch(host):
-                      offline_reason = offline_reason or 'a host name could not be redirected'
+                      note('a host name could not be redirected')
                   elif any(answered[host]):
-                      offline_reason = offline_reason or (
-                          f'{host} has a repository that does not answer and another that does')
+                      note(f'{host} has a repository that does not answer and another that does')
                   else:
                       names.add(host)
 
@@ -679,22 +694,22 @@ jobs:
                   subprocess.run(['sudo', 'tee', '-a', '/etc/hosts'], input=entries.encode(),
                                  stdout=subprocess.DEVNULL, check=True)
               except (subprocess.CalledProcessError, OSError):
-                  offline_reason = 'the runner would not let /etc/hosts be changed'
+                  note('the runner would not let /etc/hosts be changed')
               else:
                   # Confirm the redirect took effect: the same probe must now fail fast.
                   still = [u for u in hung if (urlsplit(u).hostname or '') in names and not answers(u)]
                   if still:
-                      offline_reason = 'the redirect did not take effect'
+                      note('the redirect did not take effect')
                   else:
-                      rest = '' if offline_reason else ' Every other repository is still used.'
+                      rest = '' if reasons else ' Every other repository is still used.'
                       print(f'::warning title=Trivy: Maven repository did not answer::'
                             f'{", ".join(sorted(names))} did not answer, so it is skipped for this scan '
                             f'(pointed at 127.0.0.1).{rest}')
 
-          if offline_reason:
+          if reasons:
               with open(os.environ['GITHUB_ENV'], 'a') as env:
                   env.write('TRIVY_OFFLINE_SCAN=true\n')
-              print(f'::warning title=Trivy: scanning without remote Maven resolution::{offline_reason}. '
+              print(f'::warning title=Trivy: scanning without remote Maven resolution::{"; ".join(reasons)}. '
                     'Dependencies that pin a version are still reported, but versions inherited from a '
                     'remote parent/BOM and transitive dependencies are not.')
           PY

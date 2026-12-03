@@ -98,6 +98,7 @@ All inputs are **optional** — sensible defaults are applied. Set only what you
 | `FLUTTER_VERSION` | string | `''` (latest stable) | Flutter SDK version; empty = latest of the `stable` channel. |
 | `SCAN_SEVERITY` | string | `'HIGH,CRITICAL'` | Trivy severities that are reported and gated on. |
 | `trivy_comment_mode` | string | `'full'` | `full` = comment on, and gate on, all current HIGH/CRITICAL; `diff` = comment on, and gate on, only findings **newly introduced** by the PR (existing findings neither appear nor block). A finding counts as the same only if package, CVE, target file and installed version all match. |
+| `TRIVY_EXTRA_MAVEN_REPOS` | string | `''` | Maven repository URLs, one per line, checked before the Trivy filesystem scan in addition to those declared in `pom.xml` files and a built-in list (`repo.sovrin.org`). Use it for a repository that a dependency's published POM declares. See §6, *Trivy filesystem scan*. Lines starting with `#` are ignored. |
 | `NPM_COVERAGE_COMMAND` | string | `'npm test -- --coverage'` | Command that runs tests and emits coverage. Override for non-Jest runners, e.g. `npx vitest run --coverage`. |
 | `SPOTBUGS_COMMENT_MODE` | string | `'diff'` | `diff` = the SpotBugs comment lists only findings newly introduced vs the PR's base; `full` = every current finding on every PR. |
 | `PROTECTED_BRANCHES` | string | `'master,main,develop,release-*'` | Comma-separated glob patterns of PR **base** branches that enforce blocking. See §3. |
@@ -284,6 +285,14 @@ These are things the **calling workflow / caller repo** must provide — the gat
 - `settings.gradle` / `settings.gradle.kts` at the Android location; a committed Gradle wrapper.
 - A `jacocoTestReport` task producing `**/build/reports/jacoco/**/*.xml` (the job runs
   `./gradlew testDebugUnitTest jacocoTestReport`).
+- **React Native:** `settings.gradle` there loads scripts from `../node_modules`, so when the npm
+  location has a `package.json` both Android jobs install the npm dependencies first (same
+  package-manager detection as `coverage-npm`, `NODE_VERSION`). The install is best effort: if it
+  fails, Gradle runs anyway and fails with its own message only if it really needs `node_modules`.
+- `android-lint` is advisory, so a non-zero Gradle exit does not fail the job, but it now raises a
+  `::warning` annotation instead of looking like a clean pass. Lint exits non-zero both when it finds
+  errors (the report is still produced) and when Gradle fails before linting starts, so check the
+  `android-lint-report` artifact and the job log to tell which.
 
 ### Flutter (`coverage-flutter`)
 - `pubspec.yaml` at the Flutter location; tests under `test/`.
@@ -291,25 +300,41 @@ These are things the **calling workflow / caller repo** must provide — the gat
 - Optionally pin the SDK via `FLUTTER_VERSION`.
 
 ### Trivy filesystem scan (`trivy-fs`) and Maven repositories
-- Trivy resolves a `pom.xml`'s dependencies from the Maven repositories the pom declares in its
-  direct `<repositories>`. A declared repository that accepts connections but never answers makes
-  the scan run until its timeout and then **fail** with `analyzer timed out ... context deadline
-  exceeded`, which would block every PR on that project.
+- Trivy resolves a `pom.xml`'s dependencies from Maven repositories, and it also follows the
+  `<repositories>` that the **published POMs of the dependencies** declare, not only the ones in your
+  own `pom.xml`. A repository that accepts connections but never answers makes the scan run until its
+  timeout and then **fail** with `analyzer timed out ... context deadline exceeded`, which would block
+  every PR on that project. `repo.sovrin.org` did exactly this to `mimoto`, `inji-verify`,
+  `inji-certify` and `vc-verifier`; none of their `pom.xml` files mention it, it comes from
+  `ld-signatures-java` and `key-formats-java`.
 - Before scanning, the job makes one `HEAD` request (10 s limit, redirects followed) to each
-  repository in a pom's direct `<repositories>`, in both the PR tree and the base tree. If one does
-  not answer, the whole job scans with remote Maven resolution turned off and prints a warning
-  naming the host. Repositories that fail fast (the name does not resolve, the connection is
-  refused, an HTTP error) do not trigger this: Trivy skips them in seconds and the scan stays
-  complete.
-- Not probed, because Trivy does not use them to resolve dependencies: `<pluginRepositories>`,
-  repositories inside `<profiles>`, and `<distributionManagement>`. Also not probed: mirrors from a
-  `settings.xml`, repositories declared only in a remote parent pom, and URLs that embed credentials
-  (they are skipped, and never printed).
-- **Coverage trade-off:** with remote resolution off, a dependency that pins its own `<version>` is
-  still reported, but a version inherited from a remote parent or BOM (for example a Spring Boot
-  parent) and transitive dependencies are not. In a test fixture this cut 123 findings to 8, which
-  is why it is used only as a fallback and announced in the job log. The fix is to remove or repair
-  the dead repository in the `pom.xml`.
+  repository declared in a pom's direct `<repositories>` (PR tree and base tree), to Maven Central
+  (Trivy always uses it, declared or not), to a built-in list of hosts known to be pulled in by
+  dependency POMs, and to the URLs in `TRIVY_EXTRA_MAVEN_REPOS`.
+  A host that does not answer is **pointed at `127.0.0.1` for the rest of the job**, so Trivy is
+  refused immediately, skips that repository like any other unreachable one, and still resolves
+  everything else. The job log has a warning naming the host. The decision is made once per job, so
+  the base and head scans of `trivy_comment_mode: diff` stay comparable.
+- Repositories that fail fast (the name does not resolve, the connection is refused, a TLS or HTTP
+  error) are left alone: Trivy skips them in seconds and the scan is already complete.
+- **Fallback:** the scan falls back to `TRIVY_OFFLINE_SCAN` (no remote Maven resolution) and says so
+  in a warning when a hung host cannot be redirected safely: it is given as an IP address, it also
+  has a repository that does answer (redirecting the name would cut that one off too), the redirect
+  does not take effect when it is verified, or the runner will not let `/etc/hosts` change. It also
+  falls back when more than 100 repositories are found, because only the first 100 are checked (they
+  are checked concurrently).
+  Offline mode reports a dependency that pins its own `<version>`, but not a version inherited from a
+  remote parent or BOM, nor transitive dependencies. On the same pom with a hung host, redirecting
+  found 65 findings and offline mode found 3; on the real `mimoto` and `inji-certify` poms offline
+  mode found 19 of 53 and 2 of 38.
+- Not checked, because Trivy does not use them to resolve dependencies: `<pluginRepositories>`,
+  repositories inside `<profiles>`, and `<distributionManagement>`. Also not checked: mirrors from a
+  `settings.xml`, and URLs that embed credentials (they are skipped and never printed).
+- When a new dead host appears in a dependency's POM, add its URL to `TRIVY_EXTRA_MAVEN_REPOS`, or to
+  the built-in list in the job.
+- **Seeing the findings:** the sticky comment is posted only on same-repo PRs, so the findings are
+  also written to the job summary and to a `Trivy findings` group in the job log. On a fork PR that
+  is the only place they appear.
 
 ### Container images (`trivy-image-scan`, `trivy-config`)
 - Runs when a `Dockerfile*` is present. Every `FROM` image is scanned for **OS-package**
@@ -329,7 +354,8 @@ These are things the **calling workflow / caller repo** must provide — the gat
 
 On pull requests from forks the `GITHUB_TOKEN` is read-only, so the **Trivy**, **SpotBugs** and
 **pgpverify** sticky-comment steps **auto-skip** (they compare head/base repo `full_name`, not
-`head.repo.fork`). Scans and coverage jobs still run.
+`head.repo.fork`). Scans and coverage jobs still run. The Trivy findings are still readable: they are
+written to the job summary and to the `Trivy findings` log group of the `trivy-fs` job.
 
 ---
 

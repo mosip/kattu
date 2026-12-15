@@ -131,28 +131,46 @@ jobs:
         if: steps.meta.outputs.maven == 'true'
         working-directory: src
         run: |
-          # Every top-level Maven project (a pom.xml with no pom.xml in any parent folder) is resolved separately.
-          mapfile -t tops < <(python3 - <<'PY'
+          # Every Maven project is resolved, parents first. makeAggregateBom writes target/bom.json into each module it
+          # covers, so a pom.xml that still has none is not in its parent's module list and is resolved on its own.
+          # Files under a project's own src/ folder (test fixtures, archetype templates) are not projects.
+          find . -path '*/target/bom.json' -delete
+          mapfile -t projects < <(python3 - <<'PY'
           import os
-          roots = sorted({d for d, ds, fs in os.walk(".")
-                          if "pom.xml" in fs and not any(p in d.split(os.sep) for p in (".git", "target", "node_modules"))},
-                         key=len)
-          for r in roots:
-              if not any(r != o and r.startswith(o.rstrip(os.sep) + os.sep) for o in roots):
-                  print(r)
+          dirs = {os.path.normpath(d) for d, ds, fs in os.walk(".")
+                  if "pom.xml" in fs and not any(p in d.split(os.sep) for p in (".git", "target", "node_modules"))}
+          def in_src(d):
+              parts = [] if d == "." else d.split(os.sep)
+              return any(x == "src" and (os.sep.join(parts[:i]) or ".") in dirs for i, x in enumerate(parts))
+          for d in sorted((d for d in dirs if not in_src(d)), key=lambda d: (0 if d == "." else d.count(os.sep) + 1, d)):
+              print(d)
           PY
           )
           mkdir -p .sbom-inputs
           i=0
-          for top in "${tops[@]}"; do
+          for project in "${projects[@]}"; do
+            if [ -f "$project/target/bom.json" ]; then continue; fi
             i=$((i+1))
-            echo "::group::mvn $top"
-            # Fails the job if resolution fails: an SBOM with silently missing dependencies is worse than none.
-            (cd "$top" && mvn -B -q -DskipTests \
+            log="$RUNNER_TEMP/maven-sbom-$i.log"
+            status=0
+            echo "Resolving Maven project: $project"
+            (cd "$project" && mvn -B -ntp -DskipTests \
                "org.cyclonedx:cyclonedx-maven-plugin:${CYCLONEDX_MAVEN_VERSION}:makeAggregateBom" \
-               -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false)
+               -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false) >"$log" 2>&1 || status=$?
+            echo "::group::Maven log for $project"
+            cat "$log"
             echo "::endgroup::"
-            cp "$top/target/bom.json" ".sbom-inputs/maven-$i.cdx.json"
+            # Fails the job if resolution fails: an SBOM with silently missing dependencies is worse than none.
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Maven could not resolve $project (exit code $status)"
+              exit 1
+            fi
+            # The plugin only warns, and leaves the dependencies out, when it cannot build a dependency graph.
+            if grep -Fq 'An error occurred building dependency graph' "$log"; then
+              echo "::error::Incomplete dependency graph for $project, see the Maven log above"
+              exit 1
+            fi
+            cp "$project/target/bom.json" ".sbom-inputs/maven-$i.cdx.json"
           done
 
       - name: Install syft (pinned, checksum verified)
@@ -196,9 +214,9 @@ jobs:
           DEPRECATED = {
               "GPL-2.0-with-classpath-exception": "GPL-2.0-only WITH Classpath-exception-2.0",
               "GPL-2.0-with-autoconf-exception": "GPL-2.0-only WITH Autoconf-exception-2.0",
-              "GPL-2.0-with-bison-exception": "GPL-2.0-or-later WITH Bison-exception-2.2",
+              "GPL-2.0-with-bison-exception": "GPL-2.0-only WITH Bison-exception-2.2",
               "GPL-2.0-with-font-exception": "GPL-2.0-only WITH Font-exception-2.0",
-              "GPL-2.0-with-GCC-exception": "GPL-2.0-or-later WITH GCC-exception-2.0",
+              "GPL-2.0-with-GCC-exception": "GPL-2.0-only WITH GCC-exception-2.0",
               "GPL-3.0-with-autoconf-exception": "GPL-3.0-only WITH Autoconf-exception-3.0",
               "GPL-3.0-with-GCC-exception": "GPL-3.0-only WITH GCC-exception-3.1",
           }

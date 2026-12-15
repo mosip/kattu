@@ -131,25 +131,30 @@ jobs:
         if: steps.meta.outputs.maven == 'true'
         working-directory: src
         run: |
-          # Every Maven project is resolved, parents first. makeAggregateBom writes target/bom.json into each module it
-          # covers, so a pom.xml that still has none is not in its parent's module list and is resolved on its own.
-          # Files under a project's own src/ folder (test fixtures, archetype templates) are not projects.
-          find . -path '*/target/bom.json' -delete
-          mapfile -t projects < <(python3 - <<'PY'
+          # Every Maven project is resolved. makeAggregateBom covers a project and its modules, so it is run once for each
+          # pom.xml that no other pom.xml lists as a module. Modules listed only in a profile are run on their own, since
+          # the profile may be inactive. Files under a project's own src/ folder (test fixtures, archetype templates) are
+          # not projects.
+          python3 - > "$RUNNER_TEMP/maven-projects.txt" <<'PY'
           import os
+          import xml.etree.ElementTree as ET
           dirs = {os.path.normpath(d) for d, ds, fs in os.walk(".")
                   if "pom.xml" in fs and not any(p in d.split(os.sep) for p in (".git", "target", "node_modules"))}
           def in_src(d):
               parts = [] if d == "." else d.split(os.sep)
               return any(x == "src" and (os.sep.join(parts[:i]) or ".") in dirs for i, x in enumerate(parts))
-          for d in sorted((d for d in dirs if not in_src(d)), key=lambda d: (0 if d == "." else d.count(os.sep) + 1, d)):
-              print(d)
+          dirs = {d for d in dirs if not in_src(d)}
+          listed = set()
+          for d in dirs:
+              for m in ET.parse(os.path.join(d, "pom.xml")).getroot().findall("{*}modules/{*}module"):
+                  path = os.path.normpath(os.path.join(d, (m.text or "").strip()))
+                  listed.add(os.path.dirname(path) or "." if path.endswith(".xml") else path)
+          print(*sorted(dirs - listed), sep="\n")
           PY
-          )
+          mapfile -t projects < "$RUNNER_TEMP/maven-projects.txt"
           mkdir -p .sbom-inputs
           i=0
           for project in "${projects[@]}"; do
-            if [ -f "$project/target/bom.json" ]; then continue; fi
             i=$((i+1))
             log="$RUNNER_TEMP/maven-sbom-$i.log"
             status=0

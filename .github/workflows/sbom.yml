@@ -1,0 +1,274 @@
+# Generate an SPDX 2.3 SBOM (.spdx tag-value + .spdx.json) for any branch, tag or commit of a repository.
+# Call it from another workflow (workflow_call) or run it by hand from the Actions tab (workflow_dispatch).
+# Documentation: docs/sbom-readme.md
+name: Generate SPDX SBOM
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Branch, tag or commit SHA to generate the SBOM for"
+        required: true
+        type: string
+      repository:
+        description: "owner/name to scan (empty = the calling repository)"
+        required: false
+        type: string
+        default: ""
+      maven_extra_repo:
+        description: "Extra Maven repository URL used for resolution, e.g. a snapshots repo (optional)"
+        required: false
+        type: string
+        default: ""
+      java_version:
+        description: "JDK used to resolve Maven dependencies"
+        required: false
+        type: string
+        default: "21"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit SHA to generate the SBOM for"
+        required: true
+      repository:
+        description: "owner/name to scan (empty = this repository)"
+        required: false
+        default: ""
+      maven_extra_repo:
+        description: "Extra Maven repository URL used for resolution, e.g. a snapshots repo (optional)"
+        required: false
+        default: ""
+      java_version:
+        description: "JDK used to resolve Maven dependencies"
+        required: false
+        default: "21"
+
+permissions:
+  contents: read
+
+env:
+  SYFT_VERSION: "1.57.2"
+  CYCLONEDX_MAVEN_VERSION: "2.9.3"
+  SPDX_TOOLS_VERSION: "0.8.5"
+  MAVEN_VERSION: "3.9.9"
+
+jobs:
+  sbom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the requested ref
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+          # For a private repository other than this one, add a read-only token secret:
+          # token: ${{ secrets.SBOM_READ_TOKEN }}
+
+      - name: Collect metadata
+        id: meta
+        env:
+          REPO: ${{ inputs.repository || github.repository }}
+          REF: ${{ inputs.ref }}
+        run: |
+          sha=$(git -C src rev-parse HEAD)
+          safe_ref=$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '-')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "name=${REPO#*/}-${safe_ref}" >> "$GITHUB_OUTPUT"
+          if find src -name pom.xml -not -path '*/target/*' -not -path '*/node_modules/*' | grep -q .; then
+            echo "maven=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "maven=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up JDK (Maven projects only)
+        if: steps.meta.outputs.maven == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+          cache: maven
+          cache-dependency-path: src/**/pom.xml
+
+      - name: Install Maven (pinned, checksum verified)
+        if: steps.meta.outputs.maven == 'true'
+        run: |
+          # The runner's preinstalled Maven (3.10+) rejects duplicate pom declarations that 3.9.x only warns
+          # about, which breaks many existing projects. A repo's ./mvnw is not used: some are committed without
+          # their wrapper jar and fail.
+          cd "$RUNNER_TEMP"
+          base="https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries"
+          tarball="apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          curl -sSfLO "$base/$tarball"
+          echo "$(curl -sSfL "$base/$tarball.sha512" | cut -d' ' -f1)  $tarball" | sha512sum -c -
+          tar -xzf "$tarball"
+          echo "$RUNNER_TEMP/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Write Maven settings with the extra repository
+        if: steps.meta.outputs.maven == 'true' && inputs.maven_extra_repo != ''
+        env:
+          EXTRA_REPO: ${{ inputs.maven_extra_repo }}
+        run: |
+          cat > "$RUNNER_TEMP/settings.xml" <<EOF
+          <settings>
+            <profiles><profile><id>extra</id>
+              <repositories><repository><id>extra</id><url>${EXTRA_REPO}</url>
+                <releases><enabled>true</enabled></releases><snapshots><enabled>true</enabled></snapshots>
+              </repository></repositories>
+              <pluginRepositories><pluginRepository><id>extra</id><url>${EXTRA_REPO}</url>
+                <releases><enabled>true</enabled></releases><snapshots><enabled>true</enabled></snapshots>
+              </pluginRepository></pluginRepositories>
+            </profile></profiles>
+            <activeProfiles><activeProfile>extra</activeProfile></activeProfiles>
+          </settings>
+          EOF
+          echo "MAVEN_ARGS=-s $RUNNER_TEMP/settings.xml" >> "$GITHUB_ENV"
+
+      - name: Resolve the full Maven dependency tree (CycloneDX)
+        if: steps.meta.outputs.maven == 'true'
+        working-directory: src
+        run: |
+          # Every top-level Maven project (a pom.xml with no pom.xml in any parent folder) is resolved separately.
+          mapfile -t tops < <(python3 - <<'PY'
+          import os
+          roots = sorted({d for d, ds, fs in os.walk(".")
+                          if "pom.xml" in fs and not any(p in d.split(os.sep) for p in (".git", "target", "node_modules"))},
+                         key=len)
+          for r in roots:
+              if not any(r != o and r.startswith(o.rstrip(os.sep) + os.sep) for o in roots):
+                  print(r)
+          PY
+          )
+          mkdir -p .sbom-inputs
+          i=0
+          for top in "${tops[@]}"; do
+            i=$((i+1))
+            echo "::group::mvn $top"
+            # Fails the job if resolution fails: an SBOM with silently missing dependencies is worse than none.
+            (cd "$top" && mvn -B -q -DskipTests \
+               "org.cyclonedx:cyclonedx-maven-plugin:${CYCLONEDX_MAVEN_VERSION}:makeAggregateBom" \
+               -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false)
+            echo "::endgroup::"
+            cp "$top/target/bom.json" ".sbom-inputs/maven-$i.cdx.json"
+          done
+
+      - name: Install syft (pinned, checksum verified)
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}"
+          tarball="syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          curl -sSfLO "$base/$tarball"
+          curl -sSfLO "$base/syft_${SYFT_VERSION}_checksums.txt"
+          grep " ${tarball}\$" "syft_${SYFT_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "$tarball" syft
+          sudo install syft /usr/local/bin/syft
+          syft version
+
+      - name: Generate the SBOM
+        working-directory: src
+        env:
+          SOURCE_NAME: ${{ inputs.repository || github.repository }}
+          SOURCE_VERSION: ${{ inputs.ref }}@${{ steps.meta.outputs.sha }}
+          OUT: ${{ github.workspace }}/out/${{ steps.meta.outputs.name }}
+        run: |
+          mkdir -p "$(dirname "$OUT")"
+          # sbom-cataloger: reads the resolved Maven trees in .sbom-inputs/*.cdx.json.
+          # -java-pom-cataloger: skips the static pom.xml scan, which has no transitive deps and unresolved versions.
+          # All other ecosystems (npm/yarn/pnpm lockfiles, go.mod, Python, Cargo, NuGet, GitHub Actions, ...) use syft's own catalogers.
+          syft scan dir:. -q \
+            --source-name "$SOURCE_NAME" --source-version "$SOURCE_VERSION" \
+            --exclude './**/.git/**' --exclude './**/node_modules/**' \
+            --select-catalogers '+sbom-cataloger,-java-pom-cataloger' \
+            -o "spdx-json@2.3=${OUT}.spdx.json"
+
+      - name: Fix deprecated license ids and write the .spdx file
+        env:
+          OUT: ${{ github.workspace }}/out/${{ steps.meta.outputs.name }}
+        run: |
+          python3 -m pip install -q "spdx-tools==${SPDX_TOOLS_VERSION}"
+          # syft passes through deprecated SPDX ids such as "GPL-2.0-with-classpath-exception", which are not
+          # valid in a license expression. Rewrite them to the current "<license> WITH <exception>" form.
+          python3 - "${OUT}.spdx.json" src/.sbom-inputs <<'PY'
+          import glob, json, os, re, sys
+          DEPRECATED = {
+              "GPL-2.0-with-classpath-exception": "GPL-2.0-only WITH Classpath-exception-2.0",
+              "GPL-2.0-with-autoconf-exception": "GPL-2.0-only WITH Autoconf-exception-2.0",
+              "GPL-2.0-with-bison-exception": "GPL-2.0-or-later WITH Bison-exception-2.2",
+              "GPL-2.0-with-font-exception": "GPL-2.0-only WITH Font-exception-2.0",
+              "GPL-2.0-with-GCC-exception": "GPL-2.0-or-later WITH GCC-exception-2.0",
+              "GPL-3.0-with-autoconf-exception": "GPL-3.0-only WITH Autoconf-exception-3.0",
+              "GPL-3.0-with-GCC-exception": "GPL-3.0-only WITH GCC-exception-3.1",
+          }
+          rx = re.compile(r"(?<![\w.+-])(" + "|".join(map(re.escape, DEPRECATED)) + r")(?![\w.+-])")
+          fix = lambda s: rx.sub(lambda m: DEPRECATED[m.group(1)], s) if isinstance(s, str) else s
+          def walk(o):
+              if isinstance(o, dict):
+                  for k, v in o.items():
+                      o[k] = ([fix(x) for x in v] if isinstance(v, list) else fix(v)) if k.startswith("license") else walk(v)
+              elif isinstance(o, list):
+                  for x in o:
+                      walk(x)
+              return o
+          path = sys.argv[1]
+          doc = walk(json.load(open(path)))
+          # Supplier (an NTIA minimum element): syft drops the Maven <organization> that CycloneDX records as
+          # "publisher", so copy it back by purl. Packages with no known supplier get NOASSERTION; never guess one.
+          publisher = {}
+          for f in glob.glob(os.path.join(sys.argv[2], "*.cdx.json")):
+              for c in json.load(open(f)).get("components") or []:
+                  if c.get("purl") and c.get("publisher"):
+                      publisher[c["purl"].split("?")[0]] = c["publisher"].strip()
+          for p in doc["packages"]:
+              if p.get("supplier") not in (None, "", "NOASSERTION"):
+                  continue
+              purl = next((r["referenceLocator"].split("?")[0] for r in p.get("externalRefs") or []
+                           if r.get("referenceType") == "purl"), "")
+              p["supplier"] = f"Organization: {publisher[purl]}" if purl in publisher else "NOASSERTION"
+          json.dump(doc, open(path, "w"), indent=2)
+          PY
+          # Write the tag-value .spdx with the reference SPDX library (it validates the document first).
+          pyspdxtools -i "${OUT}.spdx.json" -o "${OUT}.spdx"
+          ls -l "$(dirname "$OUT")"
+
+      - name: Validate the SBOM (SPDX spec + completeness)
+        env:
+          OUT: ${{ github.workspace }}/out/${{ steps.meta.outputs.name }}
+        run: |
+          # 1. Both files must be valid SPDX 2.3 (exits non-zero on any validation error).
+          pyspdxtools -i "${OUT}.spdx"
+          pyspdxtools -i "${OUT}.spdx.json"
+          # 2. Every resolved Maven dependency must be in the SBOM; print a summary.
+          python3 - "${OUT}.spdx.json" src/.sbom-inputs <<'PY'
+          import collections, glob, json, os, sys
+          doc = json.load(open(sys.argv[1]))
+          purls = {r["referenceLocator"].split("?")[0] for p in doc["packages"]
+                   for r in p.get("externalRefs") or [] if r.get("referenceType") == "purl"}
+          missing = []
+          for f in sorted(glob.glob(os.path.join(sys.argv[2], "*.cdx.json"))):
+              comps = json.load(open(f)).get("components") or []
+              want = {c["purl"].split("?")[0] for c in comps if c.get("purl")}
+              missing += sorted(want - purls)
+              print(f"{os.path.basename(f)}: {len(want)} resolved Maven components, {len(want - purls)} missing")
+          types = collections.Counter(next((r["referenceLocator"].split("/")[0] for r in p.get("externalRefs") or []
+                                            if r.get("referenceType") == "purl"), "no-purl") for p in doc["packages"])
+          nolic = sum(1 for p in doc["packages"] if p.get("licenseDeclared") in (None, "NOASSERTION", "NONE"))
+          nosup = sum(1 for p in doc["packages"] if p.get("supplier") in (None, "NOASSERTION"))
+          print(f"packages: {len(doc['packages'])} by type: {dict(types)}; without a declared license: {nolic}; without a supplier: {nosup}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(f"### SBOM for `{doc['name']}`\n\n| | |\n|---|---|\n| packages | {len(doc['packages'])} |\n")
+              s.write("".join(f"| {k} | {v} |\n" for k, v in sorted(types.items())))
+              s.write(f"| no declared license | {nolic} |\n| no supplier | {nosup} |\n| resolved Maven deps missing | {len(missing)} |\n")
+          if missing:
+              print("Missing from SBOM:", *missing[:50], sep="\n  ")
+              sys.exit(1)
+          PY
+
+      - name: Upload the SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-${{ steps.meta.outputs.name }}
+          path: out/
+          if-no-files-found: error

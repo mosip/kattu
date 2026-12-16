@@ -135,48 +135,99 @@ jobs:
           # pom.xml that no other pom.xml lists as a module. Modules listed only in a profile are run on their own, since
           # the profile may be inactive. Files under a project's own src/ folder (test fixtures, archetype templates) are
           # not projects.
+          mkdir -p .sbom-inputs
           python3 - > "$RUNNER_TEMP/maven-projects.txt" <<'PY'
           import os
           import xml.etree.ElementTree as ET
+          from graphlib import TopologicalSorter
+          from xml.sax.saxutils import escape
           dirs = {os.path.normpath(d) for d, ds, fs in os.walk(".")
                   if "pom.xml" in fs and not any(p in d.split(os.sep) for p in (".git", "target", "node_modules"))}
           def in_src(d):
               parts = [] if d == "." else d.split(os.sep)
               return any(x == "src" and (os.sep.join(parts[:i]) or ".") in dirs for i, x in enumerate(parts))
           dirs = {d for d in dirs if not in_src(d)}
-          listed = set()
+          modules = {d: set() for d in dirs}
           for d in dirs:
               for m in ET.parse(os.path.join(d, "pom.xml")).getroot().findall("{*}modules/{*}module"):
                   path = os.path.normpath(os.path.join(d, (m.text or "").strip()))
-                  listed.add(os.path.dirname(path) or "." if path.endswith(".xml") else path)
-          print(*sorted(dirs - listed), sep="\n")
+                  if not os.path.isdir(path):  # a module may also name a pom file
+                      if os.path.basename(path) != "pom.xml":
+                          continue
+                      path = os.path.dirname(path) or "."
+                  if path in dirs:
+                      modules[d].add(path)
+          tuple(TopologicalSorter(modules).static_order())  # fails on projects that list each other as modules
+          projects = sorted(dirs - set().union(*modules.values()))
+          print(*projects, sep="\n")
+          # Lists all projects as modules of one build. Used only if a project needs another one from this repository.
+          with open(".sbom-inputs/reactor.xml", "w", encoding="utf-8") as f:
+              f.write('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
+                      '<groupId>sbom</groupId><artifactId>sbom-reactor</artifactId><version>1</version>'
+                      '<packaging>pom</packaging><modules>')
+              f.writelines(f"<module>{escape(os.path.join('..', d))}</module>" for d in projects)
+              f.write("</modules></project>")
           PY
           mapfile -t projects < "$RUNNER_TEMP/maven-projects.txt"
-          mkdir -p .sbom-inputs
-          i=0
-          for project in "${projects[@]}"; do
-            i=$((i+1))
-            log="$RUNNER_TEMP/maven-sbom-$i.log"
-            status=0
-            echo "Resolving Maven project: $project"
-            (cd "$project" && mvn -B -ntp -DskipTests \
+
+          # resolve <label> <log file> <folder> [extra mvn arguments]
+          # Fails the job if resolution fails: an SBOM with silently missing dependencies is worse than none.
+          resolve() {
+            local label="$1" log="$2" dir="$3" status=0
+            shift 3
+            echo "Resolving Maven project: $label"
+            (cd "$dir" && mvn -B -ntp -DskipTests "$@" \
                "org.cyclonedx:cyclonedx-maven-plugin:${CYCLONEDX_MAVEN_VERSION}:makeAggregateBom" \
                -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false) >"$log" 2>&1 || status=$?
-            echo "::group::Maven log for $project"
+            echo "::group::Maven log for $label"
             cat "$log"
             echo "::endgroup::"
-            # Fails the job if resolution fails: an SBOM with silently missing dependencies is worse than none.
             if [ "$status" -ne 0 ]; then
-              echo "::error::Maven could not resolve $project (exit code $status)"
+              echo "::error::Maven could not resolve $label (exit code $status)"
               exit 1
             fi
             # The plugin only warns, and leaves the dependencies out, when it cannot build a dependency graph.
             if grep -Fq 'An error occurred building dependency graph' "$log"; then
-              echo "::error::Incomplete dependency graph for $project, see the Maven log above"
+              echo "::error::Incomplete dependency graph for $label, see the Maven log above"
               exit 1
+            fi
+          }
+          # Maven only warns when a dependency's POM is missing or invalid, and leaves out what that dependency needs.
+          bad_pom='The POM for .* is (missing|invalid)'
+
+          i=0
+          together=false
+          for project in "${projects[@]}"; do
+            i=$((i+1))
+            log="$RUNNER_TEMP/maven-sbom-$i.log"
+            resolve "$project" "$log" "$project"
+            if grep -Eq "$bad_pom" "$log"; then
+              grep -E "$bad_pom" "$log"
+              together=true
             fi
             cp "$project/target/bom.json" ".sbom-inputs/maven-$i.cdx.json"
           done
+
+          # The missing POM may belong to another project of this repository that is not published yet. Resolve all
+          # projects in one build, where Maven finds it in the source, and use that result instead.
+          if [ "$together" = true ]; then
+            log="$RUNNER_TEMP/maven-sbom-together.log"
+            resolve "all projects together" "$log" .sbom-inputs -f reactor.xml
+            if grep -E "$bad_pom" "$log"; then
+              echo "::error::The POMs above are missing or invalid, so the dependencies they declare are unknown"
+              exit 1
+            fi
+            rm .sbom-inputs/maven-*.cdx.json
+            # Drop the generated parent project from the result: it is not part of the repository.
+            python3 - .sbom-inputs/target/bom.json .sbom-inputs/maven-all.cdx.json <<'PY'
+          import json, sys
+          bom = json.load(open(sys.argv[1], encoding="utf-8"))
+          generated = bom["metadata"].pop("component")["bom-ref"]
+          bom["components"] = [c for c in bom["components"] if c.get("bom-ref") != generated]
+          bom["dependencies"] = [d for d in bom.get("dependencies") or [] if d["ref"] != generated]
+          json.dump(bom, open(sys.argv[2], "w", encoding="utf-8"))
+          PY
+          fi
 
       - name: Install syft (pinned, checksum verified)
         run: |

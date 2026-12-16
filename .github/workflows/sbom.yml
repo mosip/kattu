@@ -171,7 +171,7 @@ jobs:
           mapfile -t projects < "$RUNNER_TEMP/maven-projects.txt"
 
           # resolve <label> <log file> <folder> [extra mvn arguments]
-          # Fails the job if resolution fails: an SBOM with silently missing dependencies is worse than none.
+          # Fails if anything is unresolved: an SBOM with silently missing dependencies is worse than none.
           resolve() {
             local label="$1" log="$2" dir="$3" status=0
             shift 3
@@ -183,41 +183,41 @@ jobs:
             cat "$log"
             echo "::endgroup::"
             if [ "$status" -ne 0 ]; then
-              echo "::error::Maven could not resolve $label (exit code $status)"
-              exit 1
+              echo "::$severity::Maven could not resolve $label (exit code $status), see the Maven log above"
+              return 1
             fi
             # The plugin only warns, and leaves the dependencies out, when it cannot build a dependency graph.
             if grep -Fq 'An error occurred building dependency graph' "$log"; then
-              echo "::error::Incomplete dependency graph for $label, see the Maven log above"
-              exit 1
+              echo "::$severity::Incomplete dependency graph for $label, see the Maven log above"
+              return 1
+            fi
+            # Maven only warns when a dependency's POM is missing or invalid, and leaves out what that dependency needs.
+            if grep -E 'The POM for .* is (missing|invalid)' "$log"; then
+              echo "::$severity::$label uses the POMs above, which are missing or invalid, so what they need is unknown"
+              return 1
             fi
           }
-          # Maven only warns when a dependency's POM is missing or invalid, and leaves out what that dependency needs.
-          bad_pom='The POM for .* is (missing|invalid)'
 
+          # A project that fails on its own may need another project of this repository that is not published yet. So if
+          # there are several, resolve them all in one build, where Maven finds it in the source, before giving up.
+          severity=error
+          if [ "${#projects[@]}" -gt 1 ]; then severity=warning; fi
           i=0
           together=false
           for project in "${projects[@]}"; do
             i=$((i+1))
-            log="$RUNNER_TEMP/maven-sbom-$i.log"
-            resolve "$project" "$log" "$project"
-            if grep -Eq "$bad_pom" "$log"; then
-              grep -E "$bad_pom" "$log"
+            if ! resolve "$project" "$RUNNER_TEMP/maven-sbom-$i.log" "$project"; then
+              if [ "${#projects[@]}" -eq 1 ]; then exit 1; fi
               together=true
+              break
             fi
             cp "$project/target/bom.json" ".sbom-inputs/maven-$i.cdx.json"
           done
 
-          # The missing POM may belong to another project of this repository that is not published yet. Resolve all
-          # projects in one build, where Maven finds it in the source, and use that result instead.
           if [ "$together" = true ]; then
-            log="$RUNNER_TEMP/maven-sbom-together.log"
-            resolve "all projects together" "$log" .sbom-inputs -f reactor.xml
-            if grep -E "$bad_pom" "$log"; then
-              echo "::error::The POMs above are missing or invalid, so the dependencies they declare are unknown"
-              exit 1
-            fi
-            rm .sbom-inputs/maven-*.cdx.json
+            severity=error
+            resolve "all projects together" "$RUNNER_TEMP/maven-sbom-together.log" .sbom-inputs -f reactor.xml
+            rm -f .sbom-inputs/maven-*.cdx.json
             # Drop the generated parent project from the result: it is not part of the repository.
             python3 - .sbom-inputs/target/bom.json .sbom-inputs/maven-all.cdx.json <<'PY'
           import json, sys

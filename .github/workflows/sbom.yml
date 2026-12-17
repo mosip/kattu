@@ -51,6 +51,7 @@ env:
   CYCLONEDX_MAVEN_VERSION: "2.9.3"
   SPDX_TOOLS_VERSION: "0.8.5"
   MAVEN_VERSION: "3.9.9"
+  MAVEN_HELP_VERSION: "3.5.1"
 
 jobs:
   sbom:
@@ -132,15 +133,17 @@ jobs:
         working-directory: src
         run: |
           # Every Maven project is resolved. makeAggregateBom covers a project and its modules, so it is run once for each
-          # pom.xml that no other pom.xml lists as a module. Modules listed only in a profile are run on their own, since
-          # the profile may be inactive. Files under a project's own src/ folder (test fixtures, archetype templates) are
+          # pom.xml that no other pom.xml lists as a module. Modules listed only in an inactive profile are run on their
+          # own. Files under a project's own src/ folder (test fixtures, archetype templates) are
           # not projects.
           mkdir -p .sbom-inputs
           python3 - > "$RUNNER_TEMP/maven-projects.txt" <<'PY'
           import os
+          import re
+          import subprocess
           import xml.etree.ElementTree as ET
           from graphlib import TopologicalSorter
-          from xml.sax.saxutils import escape
+          from xml.sax.saxutils import escape, unescape
           dirs = {os.path.normpath(d) for d, ds, fs in os.walk(".")
                   if "pom.xml" in fs and not any(p in d.split(os.sep) for p in (".git", "target", "node_modules"))}
           def in_src(d):
@@ -149,8 +152,19 @@ jobs:
           dirs = {d for d in dirs if not in_src(d)}
           modules = {d: set() for d in dirs}
           for d in dirs:
-              for m in ET.parse(os.path.join(d, "pom.xml")).getroot().findall("{*}modules/{*}module"):
-                  path = os.path.normpath(os.path.join(d, (m.text or "").strip()))
+              pom = ET.parse(os.path.join(d, "pom.xml")).getroot()
+              names = [m.text or "" for m in pom.findall("{*}modules/{*}module")]
+              if pom.find("{*}profiles/{*}profile/{*}modules/{*}module") is not None:
+                  # Only Maven knows which profiles are active. If it cannot load this pom.xml on its own, the modules in
+                  # its profiles are treated as inactive: they are still resolved, as separate projects.
+                  out = subprocess.run(
+                      ["mvn", "-B", "-q", "-N", "-DforceStdout", "-Dexpression=project.modules",
+                       f"org.apache.maven.plugins:maven-help-plugin:{os.environ['MAVEN_HELP_VERSION']}:evaluate"],
+                      cwd=d, stdout=subprocess.PIPE, text=True)
+                  if out.returncode == 0:
+                      names += map(unescape, re.findall(r"<string>(.*?)</string>", out.stdout))
+              for name in names:
+                  path = os.path.normpath(os.path.join(d, name.strip()))
                   if not os.path.isdir(path):  # a module may also name a pom file
                       if os.path.basename(path) != "pom.xml":
                           continue

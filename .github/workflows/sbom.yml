@@ -131,6 +131,9 @@ jobs:
       - name: Resolve the full Maven dependency tree (CycloneDX)
         if: steps.meta.outputs.maven == 'true'
         working-directory: src
+        env:
+          # Passed to every Maven run below: a profile can depend on any of these, so they must not differ.
+          MAVEN_PROPS: "-DskipTests -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false"
         run: |
           # Every Maven project is resolved. makeAggregateBom covers a project and its modules, so it is run once for each
           # pom.xml that no other pom.xml lists as a module. Modules listed only in an inactive profile are run on their
@@ -151,14 +154,16 @@ jobs:
               return any(x == "src" and (os.sep.join(parts[:i]) or ".") in dirs for i, x in enumerate(parts))
           dirs = {d for d in dirs if not in_src(d)}
           modules = {d: set() for d in dirs}
+          artifacts = {}
           for d in dirs:
               pom = ET.parse(os.path.join(d, "pom.xml")).getroot()
+              artifacts[d] = (pom.findtext("{*}artifactId") or "").strip()
               names = [m.text or "" for m in pom.findall("{*}modules/{*}module")]
               if pom.find("{*}profiles/{*}profile/{*}modules/{*}module") is not None:
                   # Only Maven knows which profiles are active. If it cannot load this pom.xml on its own, the modules in
                   # its profiles are treated as inactive: they are still resolved, as separate projects.
                   out = subprocess.run(
-                      ["mvn", "-B", "-q", "-N", "-DforceStdout", "-Dexpression=project.modules",
+                      ["mvn", "-B", "-q", "-N", *os.environ["MAVEN_PROPS"].split(), "-DforceStdout", "-Dexpression=project.modules",
                        f"org.apache.maven.plugins:maven-help-plugin:{os.environ['MAVEN_HELP_VERSION']}:evaluate"],
                       cwd=d, stdout=subprocess.PIPE, text=True)
                   if out.returncode == 0:
@@ -174,6 +179,8 @@ jobs:
           tuple(TopologicalSorter(modules).static_order())  # fails on projects that list each other as modules
           projects = sorted(dirs - set().union(*modules.values()))
           print(*projects, sep="\n")
+          with open(".sbom-inputs/artifacts.txt", "w", encoding="utf-8") as f:
+              f.writelines(f"{a} {d}\n" for d, a in sorted(artifacts.items()))
           # Lists all projects as modules of one build. Used only if a project needs another one from this repository.
           with open(".sbom-inputs/reactor.xml", "w", encoding="utf-8") as f:
               f.write('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>'
@@ -190,9 +197,8 @@ jobs:
             local label="$1" log="$2" dir="$3" status=0
             shift 3
             echo "Resolving Maven project: $label"
-            (cd "$dir" && mvn -B -ntp -DskipTests "$@" \
-               "org.cyclonedx:cyclonedx-maven-plugin:${CYCLONEDX_MAVEN_VERSION}:makeAggregateBom" \
-               -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false) >"$log" 2>&1 || status=$?
+            (cd "$dir" && mvn -B -ntp $MAVEN_PROPS "$@" \
+               "org.cyclonedx:cyclonedx-maven-plugin:${CYCLONEDX_MAVEN_VERSION}:makeAggregateBom") >"$log" 2>&1 || status=$?
             echo "::group::Maven log for $label"
             cat "$log"
             echo "::endgroup::"
@@ -242,6 +248,20 @@ jobs:
           json.dump(bom, open(sys.argv[2], "w", encoding="utf-8"))
           PY
           fi
+
+          # Every project found above must be in the result, whatever Maven did with modules and profiles.
+          python3 - <<'PY'
+          import glob, json, sys
+          resolved = set()
+          for f in glob.glob(".sbom-inputs/maven-*.cdx.json"):
+              bom = json.load(open(f, encoding="utf-8"))
+              resolved |= {c.get("name") for c in (bom.get("components") or []) + [bom["metadata"].get("component") or {}]}
+          lines = [line.rstrip("\n").split(" ", 1) for line in open(".sbom-inputs/artifacts.txt", encoding="utf-8")]
+          missing = [d for a, d in lines if "${" not in a and a not in resolved]
+          if missing:
+              print("::error::Maven projects found but not resolved:", ", ".join(missing))
+              sys.exit(1)
+          PY
 
       - name: Install syft (pinned, checksum verified)
         run: |

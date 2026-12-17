@@ -52,7 +52,6 @@ env:
   SPDX_TOOLS_VERSION: "0.8.5"
   MAVEN_VERSION: "3.9.9"
   MAVEN_HELP_VERSION: "3.5.1"
-  MAVEN_CLEAN_VERSION: "3.4.1"
 
 jobs:
   sbom:
@@ -134,7 +133,7 @@ jobs:
         working-directory: src
         env:
           # Passed to every Maven run below: a profile can depend on any of these, so they must not differ.
-          MAVEN_PROPS: "-DskipTests -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false -Dmaven.clean.skip=true"
+          MAVEN_PROPS: "-DskipTests -DoutputFormat=json -DincludeTestScope=false -Dcyclonedx.skipNotDeployed=false"
         run: |
           # Every Maven project is resolved. makeAggregateBom covers a project and its modules, so it is run once for each
           # pom.xml that no other pom.xml lists as a module. Modules listed only in an inactive profile are run on their
@@ -190,22 +189,38 @@ jobs:
           PY
           mapfile -t projects < "$RUNNER_TEMP/maven-projects.txt"
 
+          # Makes Maven write the folder and the effective group, artifact and version of every project in a build to a file,
+          # for the check at the end of this step. It only reads the projects. One entry more than there are projects, for
+          # the generated parent; Maven leaves the entries it has no project for as they are. The help plugin itself adds
+          # the first "${" and the last "}".
+          identity=""
+          for ((n = 0; n <= $(wc -l < .sbom-inputs/dirs.txt); n++)); do
+            p="session.projects[$n]"
+            identity+="\${$p.basedir}|\${$p.groupId}|\${$p.artifactId}|\${$p.version};;"
+          done
+          identity="${identity#??}"
+          identity="${identity%???}"
+
           # resolve <label> <log file> <folder> [extra mvn arguments]
-          # The clean goal is told to skip, so it does nothing. But unlike makeAggregateBom it runs in every module, so Maven
-          # logs the group, artifact, version and folder of each one. The check at the end of this step reads them.
           # Fails if anything is unresolved: an SBOM with silently missing dependencies is worse than none.
           resolve() {
             local label="$1" log="$2" dir="$3" status=0
             shift 3
             echo "Resolving Maven project: $label"
             (cd "$dir" && mvn -B -ntp $MAVEN_PROPS "$@" \
-               "org.apache.maven.plugins:maven-clean-plugin:${MAVEN_CLEAN_VERSION}:clean" \
+               "org.apache.maven.plugins:maven-help-plugin:${MAVEN_HELP_VERSION}:evaluate" \
+               "-Dexpression=$identity" "-Doutput=$log.projects" \
                "org.cyclonedx:cyclonedx-maven-plugin:${CYCLONEDX_MAVEN_VERSION}:makeAggregateBom") >"$log" 2>&1 || status=$?
             echo "::group::Maven log for $label"
             cat "$log"
             echo "::endgroup::"
             if [ "$status" -ne 0 ]; then
               echo "::$severity::Maven could not resolve $label (exit code $status), see the Maven log above"
+              return 1
+            fi
+            # The checks below need Maven's warnings, which a project can turn off in its .mvn folder.
+            if ! grep -Fq 'BUILD SUCCESS' "$log"; then
+              echo "::$severity::Maven's normal log output is turned off for $label, so missing dependencies would go unnoticed"
               return 1
             fi
             # The plugin only warns, and leaves the dependencies out, when it cannot build a dependency graph.
@@ -225,7 +240,7 @@ jobs:
           severity=error
           if [ "${#projects[@]}" -gt 1 ]; then severity=warning; fi
           i=0
-          logs=()
+          built=()
           together=false
           for project in "${projects[@]}"; do
             i=$((i+1))
@@ -234,14 +249,24 @@ jobs:
               together=true
               break
             fi
-            logs+=("$RUNNER_TEMP/maven-sbom-$i.log" "$project")
+            built+=("$RUNNER_TEMP/maven-sbom-$i.log.projects")
             cp "$project/target/bom.json" ".sbom-inputs/maven-$i.cdx.json"
           done
 
           if [ "$together" = true ]; then
             severity=error
+            # One build cannot apply the .mvn settings of a single project, which may turn on profiles or extensions.
+            for project in "${projects[@]}"; do
+              while [ "$project" != . ]; do
+                if [ -d "$project/.mvn" ]; then
+                  echo "::error::The projects must be resolved together, but $project has its own .mvn settings, which would be ignored"
+                  exit 1
+                fi
+                project="$(dirname "$project")"
+              done
+            done
             resolve "all projects together" "$RUNNER_TEMP/maven-sbom-together.log" .sbom-inputs -f reactor.xml
-            logs=("$RUNNER_TEMP/maven-sbom-together.log" .sbom-inputs)
+            built=("$RUNNER_TEMP/maven-sbom-together.log.projects")
             rm -f .sbom-inputs/maven-*.cdx.json
             # Drop the generated parent project from the result: it is not part of the repository.
             python3 - .sbom-inputs/target/bom.json .sbom-inputs/maven-all.cdx.json <<'PY'
@@ -256,16 +281,15 @@ jobs:
 
           # Every project found above must have been built by Maven and be in the result, whatever modules, profiles or
           # plugin settings the project uses.
-          python3 - "${logs[@]}" <<'PY'
-          import glob, json, os, re, sys
-          # [INFO] ----< group:artifact >----
-          # [INFO] Building name version   [1/2]
-          # [INFO]   from path/pom.xml
-          header = re.compile(r"-< ([^\s:]+):(\S+) >-.*\n\[INFO\] Building .*?(\S+)(?: +\[\d+/\d+\])?\n\[INFO\]   from (.+)")
+          python3 - "${built[@]}" <<'PY'
+          import glob, json, os, sys
           built = {}
-          for log, folder in zip(sys.argv[1::2], sys.argv[2::2]):
-              for group, name, version, pom in header.findall(open(log, encoding="utf-8", errors="replace").read()):
-                  built[os.path.realpath(os.path.join(folder, os.path.dirname(pom)))] = (group, name, version)
+          for file in sys.argv[1:]:
+              # A project can redirect this output in its pom.xml. Its modules are then reported as missing.
+              text = open(file, encoding="utf-8").read() if os.path.exists(file) else ""
+              for entry in text.strip().split(";;"):
+                  folder, *gav = entry.split("|")
+                  built[os.path.realpath(folder)] = tuple(gav)
           resolved = set()
           for f in glob.glob(".sbom-inputs/maven-*.cdx.json"):
               bom = json.load(open(f, encoding="utf-8"))

@@ -9,7 +9,40 @@ const axiosInstance = axios.create({
 
 let octokit;
 
+// Post-merge Slack alerts are for the merge build, not later jobs on the same SHA.
+const POST_MERGE_NOTIFY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 // ------------------ HELPERS ------------------
+
+function isDependabotCheck(check) {
+  const name = (check?.name || "").trim().toLowerCase();
+  return name === "dependabot" || name.startsWith("dependabot ");
+}
+
+function getActionableFailedChecks(checkRuns) {
+  return (checkRuns || []).filter(
+    (check) => check.conclusion === "failure" && !isDependabotCheck(check)
+  );
+}
+
+function isOutsidePostMergeWindow(checkSuite, mergedAt) {
+  const suiteStarted = Date.parse(checkSuite?.created_at || checkSuite?.updated_at);
+  const merged = Date.parse(mergedAt);
+
+  // Fail closed: if either timestamp is missing, do not treat this as a fresh merge build.
+  if (Number.isNaN(suiteStarted) || Number.isNaN(merged)) {
+    return true;
+  }
+
+  return suiteStarted - merged > POST_MERGE_NOTIFY_WINDOW_MS;
+}
+
+export {
+  POST_MERGE_NOTIFY_WINDOW_MS,
+  isDependabotCheck,
+  getActionableFailedChecks,
+  isOutsidePostMergeWindow,
+};
 
 async function notifySlack(channel, message, slackToken, blocks = null) {
   try {
@@ -58,7 +91,8 @@ async function getPullRequestDetails(owner, repo, commitSha, octokit) {
       number: prData.number,
       html_url: prData.html_url,
       user: { login: prData.user.login },
-      merged: prData.merged // ✅ IMPORTANT
+      merged: prData.merged, // ✅ IMPORTANT
+      merged_at: prData.merged_at,
     };
 
   } catch (error) {
@@ -174,11 +208,17 @@ export const handler = async (event) => {
     console.log("GitHub Username:", githubUsername);
 
     // -------- FAILED CHECKS --------
-    const failedChecks = checksResponse.data.check_runs.filter(
-      c => c.conclusion === 'failure'
-    );
+    const failedChecks = getActionableFailedChecks(checksResponse.data.check_runs);
 
-    if (!failedChecks.length) return { statusCode: 200 };
+    if (!failedChecks.length) {
+      console.log("Ignoring Dependabot-only or empty failure suite");
+      return { statusCode: 200 };
+    }
+
+    if (pr.merged && isOutsidePostMergeWindow(checkSuite, pr.merged_at)) {
+      console.log("Ignoring stale post-merge failure outside the 24h notify window");
+      return { statusCode: 200 };
+    }
 
     const failureList = failedChecks
       .slice(0, 5)

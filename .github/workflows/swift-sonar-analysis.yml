@@ -29,7 +29,7 @@ env:
 
 jobs:
   swift-sonar-analysis:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v3
         with:
@@ -76,7 +76,7 @@ jobs:
               # Run tests with xcodebuild for iOS simulator
               xcodebuild test \
                   -scheme "${{ inputs.TEST_SCHEME }}" \
-                  -destination 'platform=iOS Simulator,OS=latest,name=iPhone 15' \
+                  -destination 'platform=iOS Simulator,OS=latest,name=iPhone 17' \
                   -enableCodeCoverage YES \
                   -derivedDataPath $DERIVED_DATA || true
 

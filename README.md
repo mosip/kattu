@@ -19,4 +19,5 @@ The documentation for the workflows is available via the following provided link
 * [npm-publish-to-npm-registry.yml](docs/npm-publish-to-npm-registry-readme.md#npm-publish-to-npm-registry-workflow)
 * [npm-sonar-analysis.yml](docs/npm-sonar-analysis-readme.md#npm-sonar-analysis-workflow)
 * [release-changes.yml](docs/release-changes-readme.md#releasepre-release-preparation-workflow)
+* [sbom.yml](docs/sbom-readme.md#generate-spdx-sbom)
 * [tag.yml](docs/tag-readme.md#tagging-of-repos-workflow)
